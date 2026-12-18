@@ -1,0 +1,9 @@
+[package]
+name = "pyramid"
+version = "0.1.0"
+edition = "2021"
+description = "Reorder top-level Python definitions: public first, then callers before callees."
+
+[dependencies]
+tree-sitter = "0.25"
+tree-sitter-python = "0.25"
