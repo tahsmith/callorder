@@ -235,7 +235,7 @@ def run():
 }
 
 #[test]
-fn mutual_recursion_keeps_original_order() {
+fn mutual_recursion_follows_reading_order() {
     let src = "\
 def _odd(n):
     return n != 0 and _even(n - 1)
@@ -248,7 +248,7 @@ def _even(n):
 def is_even(n):
     return _even(n)
 ";
-    assert_eq!(names(&run(src)), ["is_even", "_odd", "_even"]);
+    assert_eq!(names(&run(src)), ["is_even", "_even", "_odd"]);
 }
 
 #[test]
@@ -291,4 +291,168 @@ def api():
     let out = run(src);
     assert!(out.starts_with("X = 1  # trailing comment\n"));
     assert_eq!(names(&out), ["api", "_helper"]);
+}
+
+#[test]
+fn ties_follow_first_use() {
+    let src = "\
+def _a():
+    pass
+
+
+def _b():
+    pass
+
+
+def main():
+    _b()
+    _a()
+";
+    assert_eq!(names(&run(src)), ["main", "_b", "_a"]);
+}
+
+#[test]
+fn ties_follow_first_use_across_levels() {
+    // Level 2 follows the order of level 1, which follows main's body.
+    let src = "\
+def _d():
+    pass
+
+
+def _c():
+    pass
+
+
+def _b():
+    _d()
+
+
+def _a():
+    _c()
+
+
+def main():
+    _a()
+    _b()
+";
+    assert_eq!(names(&run(src)), ["main", "_a", "_b", "_c", "_d"]);
+}
+
+#[test]
+fn unreferenced_items_keep_original_order() {
+    let src = "\
+def _z():
+    pass
+
+
+def b():
+    pass
+
+
+def a():
+    pass
+";
+    assert_eq!(names(&run(src)), ["b", "a", "_z"]);
+}
+
+#[test]
+fn code_run_at_definition_time_keeps_its_dependencies_above() {
+    // The metaclass runs when `Widget` is defined and calls `_media`, so
+    // `_media` must stay above `Widget` even though `Widget` does not name it.
+    let src = "\
+def _media(cls):
+    return 1
+
+
+class _Meta(type):
+    def __new__(mcs, name, bases, attrs):
+        cls = super().__new__(mcs, name, bases, attrs)
+        cls.media = _media(cls)
+        return cls
+
+
+class Widget(metaclass=_Meta):
+    pass
+";
+    assert_eq!(names(&run(src)), ["_Meta", "_media", "Widget"]);
+}
+
+#[test]
+fn decorator_body_dependencies_stay_above() {
+    let src = "\
+def _register(f):
+    return f
+
+
+def deco(f):
+    return _register(f)
+
+
+@deco
+def api():
+    pass
+";
+    assert_eq!(names(&run(src)), ["deco", "_register", "api"]);
+}
+
+#[test]
+fn definitions_with_side_effects_keep_their_relative_order() {
+    // Both classes register themselves through the base class, so their
+    // order is observable. `route` is not a known inert decorator and may
+    // call `view`, so `_helper` stays above `view`.
+    let src = "\
+class _B(Base):
+    pass
+
+
+def _helper():
+    pass
+
+
+class _A(Base):
+    pass
+
+
+@route
+def view():
+    _helper()
+
+
+def api():
+    view()
+";
+    let out = names(&run(src));
+    let pos = |s: &str| out.iter().position(|x| x == s).unwrap();
+    assert!(pos("_B") < pos("_A"));
+    assert!(pos("_A") < pos("view"));
+    assert!(pos("_helper") < pos("view"));
+}
+
+#[test]
+fn inert_decorators_do_not_pin_callees() {
+    let src = "\
+def _helper():
+    return 1
+
+
+@property
+def api():
+    return _helper()
+";
+    assert_eq!(names(&run(src)), ["api", "_helper"]);
+}
+
+#[test]
+fn decorator_that_calls_the_function_keeps_its_callees_above() {
+    // `run_now` calls `api` while `api` is being defined.
+    let src = "\
+def _helper():
+    return 1
+
+
+@run_now
+def api():
+    return _helper()
+";
+    assert_eq!(names(&run(src)), ["_helper", "api"]);
 }

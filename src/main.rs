@@ -1,9 +1,14 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+// The parser allocates many small nodes; mimalloc is markedly faster for that.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "\
-usage: pyramid [--check | --stdout] PATH...
+usage: pyramid [--check | --stdout] [--verify] PATH...
 
 Reorder top-level Python definitions: public names first, then callers above
 callees, so the most deeply nested helpers come last.
@@ -13,6 +18,7 @@ Files are rewritten in place unless an option is given.
 
   --check    report files that would change; exit 1 if any would
   --stdout   print the result instead of writing it (one file only)
+  --verify   also re-parse each changed file and compare its other statements
 ";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -24,11 +30,13 @@ enum Mode {
 
 fn main() -> ExitCode {
     let mut mode = Mode::Write;
+    let mut full_check = false;
     let mut paths = Vec::new();
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--check" => mode = Mode::Check,
             "--stdout" => mode = Mode::Stdout,
+            "--verify" => full_check = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -51,7 +59,7 @@ fn main() -> ExitCode {
             eprintln!("stdin: {e}");
             return ExitCode::from(2);
         }
-        return match pyramid::reorder(&src) {
+        return match pyramid::reorder_with(&src, full_check) {
             Ok(out) => {
                 for w in &out.warnings {
                     eprintln!("stdin: {w}");
@@ -78,49 +86,15 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    let reports = run_parallel(&files, mode, full_check);
     let mut failed = false;
     let mut would_change = false;
-    for file in &files {
-        let src = match std::fs::read_to_string(file) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("{}: {e}", file.display());
-                failed = true;
-                continue;
-            }
-        };
-        let out = match pyramid::reorder(&src) {
-            Ok(o) => o,
-            Err(e) => {
-                eprintln!("{}: {e}", file.display());
-                failed = true;
-                continue;
-            }
-        };
-        for w in &out.warnings {
-            eprintln!("{}: {w}", file.display());
-        }
-        match mode {
-            Mode::Stdout => {
-                let _ = std::io::stdout().write_all(out.text.as_bytes());
-            }
-            Mode::Check => {
-                if out.changed {
-                    println!("would reorder {}", file.display());
-                    would_change = true;
-                }
-            }
-            Mode::Write => {
-                if out.changed {
-                    if let Err(e) = std::fs::write(file, &out.text) {
-                        eprintln!("{}: {e}", file.display());
-                        failed = true;
-                    } else {
-                        println!("reordered {}", file.display());
-                    }
-                }
-            }
-        }
+    let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
+    for r in &reports {
+        let _ = out.write_all(r.stdout.as_bytes());
+        let _ = err.write_all(r.stderr.as_bytes());
+        failed |= r.failed;
+        would_change |= r.changed && mode == Mode::Check;
     }
 
     if failed {
@@ -130,6 +104,76 @@ fn main() -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+#[derive(Default)]
+struct Report {
+    stdout: String,
+    stderr: String,
+    failed: bool,
+    changed: bool,
+}
+
+/// Process files on all cores; reports come back in file order.
+fn run_parallel(files: &[PathBuf], mode: Mode, full_check: bool) -> Vec<Report> {
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(files.len().max(1));
+    let mut reports: Vec<(usize, Report)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(file) = files.get(i) else { break };
+                        done.push((i, process(file, mode, full_check)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    reports.sort_unstable_by_key(|(i, _)| *i);
+    reports.into_iter().map(|(_, r)| r).collect()
+}
+
+fn process(file: &Path, mode: Mode, full_check: bool) -> Report {
+    let mut r = Report::default();
+    let name = file.display();
+    let src = match std::fs::read_to_string(file) {
+        Ok(s) => s,
+        Err(e) => {
+            r.stderr = format!("{name}: {e}\n");
+            r.failed = true;
+            return r;
+        }
+    };
+    let out = match pyramid::reorder_with(&src, full_check) {
+        Ok(o) => o,
+        Err(e) => {
+            r.stderr = format!("{name}: {e}\n");
+            r.failed = true;
+            return r;
+        }
+    };
+    for w in &out.warnings {
+        r.stderr.push_str(&format!("{name}: {w}\n"));
+    }
+    r.changed = out.changed;
+    match mode {
+        Mode::Stdout => r.stdout = out.text,
+        Mode::Check if out.changed => r.stdout = format!("would reorder {name}\n"),
+        Mode::Write if out.changed => match std::fs::write(file, &out.text) {
+            Ok(()) => r.stdout = format!("reordered {name}\n"),
+            Err(e) => {
+                r.stderr.push_str(&format!("{name}: {e}\n"));
+                r.failed = true;
+            }
+        },
+        _ => {}
+    }
+    r
 }
 
 fn collect_files(path: &Path, out: &mut Vec<PathBuf>) {

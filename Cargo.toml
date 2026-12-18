@@ -1,9 +1,16 @@
 [package]
 name = "pyramid"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "Reorder top-level Python definitions: public first, then callers before callees."
 
 [dependencies]
-tree-sitter = "0.25"
-tree-sitter-python = "0.25"
+ruff_python_ast = "0.0.25"
+ruff_python_parser = "0.0.25"
+ruff_text_size = "0.0.25"
+rustc-hash = "2"
+mimalloc = "0.1"
+
+[profile.release]
+lto = true
+codegen-units = 1

@@ -9,12 +9,20 @@
 //! seeing the same definitions at the same time.
 //!
 //! References that Python evaluates when the definition executes (decorators,
-//! base classes, default values, class-body statements and, without
-//! `from __future__ import annotations`, annotations) are hard constraints:
-//! the referenced definition is kept above the one that uses it.
+//! base classes, metaclasses, default values, class-body statements and,
+//! without `from __future__ import annotations`, annotations) are hard
+//! constraints: the referenced definition, and everything it references in
+//! turn, is kept above the one that uses it.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use tree_sitter::{Node, Parser};
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hash, Hasher};
+
+use rustc_hash::{FxBuildHasher, FxHashMap};
+use std::sync::OnceLock;
+
+use ruff_python_ast::visitor::{self, Visitor};
+use ruff_python_ast::{Decorator, Expr, ExprContext, Stmt, StmtClassDef, StmtFunctionDef};
+use ruff_text_size::{Ranged, TextSize};
 
 #[derive(Debug)]
 pub struct Outcome {
@@ -34,22 +42,43 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Reorder one module. Moved text is checked structurally: every moved
+/// definition is a whole set of lines starting at column 0 with nothing after
+/// the statement on its last line, each reordered run lies strictly between
+/// its neighbouring statements, and each replaced region keeps the same
+/// non-blank lines. Together these guarantee that the output parses and that
+/// every other statement is unchanged.
 pub fn reorder(src: &str) -> Result<Outcome, Error> {
-    let tree = parse(src)?;
-    let root = tree.root_node();
-    let ctx = Ctx {
-        src,
-        future_annotations: has_future_annotations(root, src),
-    };
-    let public_names = dunder_all(root, src);
-    let units = top_level_units(root);
-    let lines = split_lines(src);
+    reorder_with(src, false)
+}
+
+/// `reorder`, optionally also re-parsing the output and comparing every
+/// statement other than a definition with the input (`full_check`).
+pub fn reorder_with(src: &str, full_check: bool) -> Result<Outcome, Error> {
+    let lines = Lines::new(src);
+    let suite = parse(src, &lines)?;
+    let ctx = Ctx { future_annotations: has_future_annotations(&suite) };
+    let public_names = dunder_all(&suite);
+    let units = top_level_units(&suite, &lines);
 
     let mut warnings = Vec::new();
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-    for run in def_runs(&units) {
-        match reorder_run(&ctx, &public_names, run, &lines) {
-            Ok(Some(r)) => replacements.push(r),
+    for (i, j) in def_runs(&units) {
+        let run = &units[i..j];
+        let isolated = (i == 0 || units[i - 1].end < units[i].start)
+            && (j == units.len() || units[j].start > units[j - 1].end);
+        let result = if isolated {
+            reorder_run(&ctx, &public_names, run, &lines)
+        } else {
+            Err(format!("line {}: run shares a line with another statement; run left unchanged", run[0].start + 1))
+        };
+        match result {
+            Ok(Some(r)) => {
+                if line_multiset(lines.span(r.0, r.1)) != line_multiset(&r.2) {
+                    return Err(Error("internal error, moved lines differ from input".into()));
+                }
+                replacements.push(r)
+            }
             Ok(None) => {}
             Err(w) => warnings.push(w),
         }
@@ -60,7 +89,9 @@ pub fn reorder(src: &str) -> Result<Outcome, Error> {
     }
 
     let text = apply_replacements(src, &lines, &replacements);
-    verify(src, &text)?;
+    if full_check {
+        verify(src, &suite, &text)?;
+    }
     let changed = text != src;
     Ok(Outcome { text, changed, warnings })
 }
@@ -68,15 +99,13 @@ pub fn reorder(src: &str) -> Result<Outcome, Error> {
 // ---------------------------------------------------------------------------
 // Module structure
 
-struct Ctx<'a> {
-    src: &'a str,
+struct Ctx {
     future_annotations: bool,
 }
 
 /// A top-level statement, with any comment lines directly above it.
-#[derive(Clone, Copy)]
-struct Unit<'t> {
-    node: Node<'t>,
+struct Unit<'a> {
+    stmt: &'a Stmt,
     /// First line of the unit (its leading comments, if any).
     start: usize,
     /// Last line of the unit.
@@ -84,58 +113,49 @@ struct Unit<'t> {
     is_def: bool,
 }
 
-fn top_level_units<'t>(root: Node<'t>) -> Vec<Unit<'t>> {
-    let mut units: Vec<Unit<'t>> = Vec::new();
-    let mut pending_comment_start: Option<usize> = None;
-    let mut cursor = root.walk();
-    for child in root.named_children(&mut cursor) {
-        let start = child.start_position().row;
-        let end = last_row(child);
-        if child.kind() == "comment" {
-            // A comment on the same line as the previous statement trails it.
-            if pending_comment_start.is_none() && units.last().is_some_and(|u| u.end == start) {
+fn top_level_units<'a>(suite: &'a [Stmt], lines: &Lines) -> Vec<Unit<'a>> {
+    let mut units: Vec<Unit<'a>> = Vec::with_capacity(suite.len());
+    let mut next_free = 0; // first line not yet assigned to a unit
+    for stmt in suite {
+        let range = stmt.range();
+        let start = lines.row(range.start());
+        let end = lines.row(range.end() - TextSize::from(1)).max(start);
+
+        // Lines between the previous statement and this one hold only
+        // comments and blank lines. An indented comment directly after a
+        // definition belongs to its body; the first other comment starts
+        // this unit.
+        let mut first = start;
+        let mut pending = false;
+        for row in next_free..start {
+            let line = lines.line(row);
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() {
                 continue;
             }
-            // An indented comment after a definition belongs to its body.
-            if child.start_position().column > 0 && pending_comment_start.is_none() {
-                if let Some(prev) = units.last_mut() {
-                    if prev.is_def {
-                        prev.end = prev.end.max(end);
-                        continue;
+            let indented = trimmed.len() < line.len();
+            match units.last_mut() {
+                Some(prev) if !pending && indented && prev.is_def => prev.end = row,
+                _ => {
+                    if !pending {
+                        first = row;
+                        pending = true;
                     }
                 }
             }
-            pending_comment_start.get_or_insert(start);
-            continue;
         }
-        let first = pending_comment_start.take().unwrap_or(start);
-        units.push(Unit {
-            node: child,
-            start: first,
-            end,
-            is_def: is_definition(child),
-        });
+        units.push(Unit { stmt, start: first.min(start), end, is_def: is_definition(stmt) });
+        next_free = end + 1;
     }
     units
 }
 
-fn last_row(node: Node) -> usize {
-    let p = node.end_position();
-    if p.column == 0 && p.row > node.start_position().row {
-        p.row - 1
-    } else {
-        p.row
-    }
+fn is_definition(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_))
 }
 
-fn is_definition(node: Node) -> bool {
-    matches!(
-        node.kind(),
-        "function_definition" | "class_definition" | "decorated_definition"
-    )
-}
-
-fn def_runs<'a, 't>(units: &'a [Unit<'t>]) -> Vec<&'a [Unit<'t>]> {
+/// Index ranges of runs of at least two consecutive definitions.
+fn def_runs(units: &[Unit]) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
     let mut i = 0;
     while i < units.len() {
@@ -145,69 +165,58 @@ fn def_runs<'a, 't>(units: &'a [Unit<'t>]) -> Vec<&'a [Unit<'t>]> {
         }
         let j = (i..units.len()).find(|&k| !units[k].is_def).unwrap_or(units.len());
         if j - i >= 2 {
-            runs.push(&units[i..j]);
+            runs.push((i, j));
         }
         i = j;
     }
     runs
 }
 
-fn def_name<'s>(node: Node, src: &'s str) -> Option<&'s str> {
-    let def = if node.kind() == "decorated_definition" {
-        node.child_by_field_name("definition")?
-    } else {
-        node
-    };
-    def.child_by_field_name("name")?.utf8_text(src.as_bytes()).ok()
+fn def_name(stmt: &Stmt) -> &str {
+    match stmt {
+        Stmt::FunctionDef(f) => f.name.as_str(),
+        Stmt::ClassDef(c) => c.name.as_str(),
+        _ => "",
+    }
 }
 
-fn has_future_annotations(root: Node, src: &str) -> bool {
-    let mut cursor = root.walk();
-    let found = root.named_children(&mut cursor).any(|c| {
-        c.kind() == "future_import_statement"
-            && c.utf8_text(src.as_bytes()).is_ok_and(|t| t.contains("annotations"))
-    });
-    found
+fn has_future_annotations(suite: &[Stmt]) -> bool {
+    suite.iter().any(|s| match s {
+        Stmt::ImportFrom(i) => {
+            i.module.as_ref().is_some_and(|m| m.as_str() == "__future__")
+                && i.names.iter().any(|a| a.name.as_str() == "annotations")
+        }
+        _ => false,
+    })
 }
 
 /// Names listed in a literal `__all__ = [...]` / `(...)`, if present.
-fn dunder_all(root: Node, src: &str) -> Option<HashSet<String>> {
-    let mut cursor = root.walk();
-    for stmt in root.named_children(&mut cursor) {
-        if stmt.kind() != "expression_statement" {
-            continue;
-        }
-        let Some(assign) = stmt.named_child(0) else { continue };
-        if assign.kind() != "assignment" {
-            continue;
-        }
-        let (Some(left), Some(right)) =
-            (assign.child_by_field_name("left"), assign.child_by_field_name("right"))
-        else {
-            continue;
+fn dunder_all(suite: &[Stmt]) -> Option<HashSet<String>> {
+    for stmt in suite {
+        let (target, value) = match stmt {
+            Stmt::Assign(a) if a.targets.len() == 1 => (&a.targets[0], &*a.value),
+            Stmt::AnnAssign(a) => match &a.value {
+                Some(v) => (&*a.target, &**v),
+                None => continue,
+            },
+            _ => continue,
         };
-        if left.utf8_text(src.as_bytes()).ok() != Some("__all__") {
+        if !matches!(target, Expr::Name(n) if n.id.as_str() == "__all__") {
             continue;
         }
-        if !matches!(right.kind(), "list" | "tuple") {
-            continue;
-        }
-        let mut names = HashSet::new();
-        let mut c2 = right.walk();
-        for item in right.named_children(&mut c2) {
-            if item.kind() != "string" {
-                continue;
-            }
-            let mut c3 = item.walk();
-            for part in item.named_children(&mut c3) {
-                if part.kind() == "string_content" {
-                    if let Ok(t) = part.utf8_text(src.as_bytes()) {
-                        names.insert(t.to_string());
-                    }
-                }
-            }
-        }
-        return Some(names);
+        let elts = match value {
+            Expr::List(l) => &l.elts,
+            Expr::Tuple(t) => &t.elts,
+            _ => continue,
+        };
+        return Some(
+            elts.iter()
+                .filter_map(|e| match e {
+                    Expr::StringLiteral(s) => Some(s.value.to_str().to_string()),
+                    _ => None,
+                })
+                .collect(),
+        );
     }
     None
 }
@@ -219,14 +228,19 @@ fn is_public(name: &str, public_names: &Option<HashSet<String>>) -> bool {
     }
 }
 
+fn debug_enabled() -> bool {
+    static DEBUG: OnceLock<bool> = OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var_os("PYRAMID_DEBUG").is_some())
+}
+
 // ---------------------------------------------------------------------------
 // Reordering one run of definitions
 
 /// One movable item: a definition, or consecutive definitions sharing a name
 /// (`@overload` stubs and their implementation).
-struct Item<'t> {
-    name: String,
-    nodes: Vec<Node<'t>>,
+struct Item<'a> {
+    name: &'a str,
+    stmts: Vec<&'a Stmt>,
     start: usize,
     end: usize,
 }
@@ -235,37 +249,51 @@ fn reorder_run(
     ctx: &Ctx,
     public_names: &Option<HashSet<String>>,
     run: &[Unit],
-    lines: &[&str],
+    lines: &Lines,
 ) -> Result<Option<(usize, usize, String)>, String> {
     let first_line = run[0].start + 1;
 
-    // Statements sharing a line cannot be moved line by line.
+    // Each definition must occupy whole lines: it starts at column 0 and
+    // only a comment may follow it on its last line.
     for w in run.windows(2) {
         if w[1].start <= w[0].end {
             return Err(format!("line {first_line}: definitions share a line; run left unchanged"));
         }
     }
+    for u in run {
+        let range = u.stmt.range();
+        let last = lines.line(u.end);
+        let after = &lines.src[range.end().to_usize()..lines.starts[u.end] + last.len()];
+        let rest = after.trim_start();
+        if lines.starts[lines.row(range.start())] != range.start().to_usize()
+            || !(rest.is_empty() || rest.starts_with('#'))
+        {
+            return Err(format!(
+                "line {}: definition does not occupy whole lines; run left unchanged",
+                u.start + 1
+            ));
+        }
+    }
 
     let mut items: Vec<Item> = Vec::new();
     for u in run {
-        let name = def_name(u.node, ctx.src)
-            .ok_or_else(|| format!("line {}: unnamed definition", u.start + 1))?
-            .to_string();
+        let name = def_name(u.stmt);
         match items.last_mut() {
             Some(last) if last.name == name => {
-                last.nodes.push(u.node);
+                last.stmts.push(u.stmt);
                 last.end = u.end;
             }
-            _ => items.push(Item { name, nodes: vec![u.node], start: u.start, end: u.end }),
+            _ => items.push(Item { name, stmts: vec![u.stmt], start: u.start, end: u.end }),
         }
     }
     if items.len() < 2 {
         return Ok(None);
     }
 
-    let mut index: HashMap<&str, usize> = HashMap::new();
+    let mut index: FxHashMap<&str, usize> =
+        FxHashMap::with_capacity_and_hasher(items.len(), FxBuildHasher);
     for (i, it) in items.iter().enumerate() {
-        if index.insert(it.name.as_str(), i).is_some() {
+        if index.insert(it.name, i).is_some() {
             return Err(format!(
                 "line {first_line}: `{}` is defined more than once; run left unchanged",
                 it.name
@@ -273,35 +301,74 @@ fn reorder_run(
         }
     }
 
-    // Soft edges: caller -> callee (any reference). Hard edges: dep -> user
-    // (reference evaluated at definition time).
+    // uses[i]: (item, offset of first reference) for every item i refers to.
+    // eager[i]: items i refers to when its definition executes.
     let n = items.len();
-    let mut calls: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut hard: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut uses: Vec<Vec<(usize, usize)>> = Vec::with_capacity(n);
+    let mut eager: Vec<Vec<usize>> = Vec::with_capacity(n);
+    let mut effectful: Vec<usize> = Vec::new();
+    let mut calls_self = vec![false; n];
     for (i, it) in items.iter().enumerate() {
-        let mut all = HashSet::new();
-        let mut eager = HashSet::new();
-        for &node in &it.nodes {
-            all_refs(ctx, node, &mut all);
-            eager_refs(ctx, node, &mut eager);
+        let mut all = Refs::new(&index, i, false, ctx.future_annotations);
+        let mut ev = Refs::new(&index, i, true, ctx.future_annotations);
+        for &stmt in &it.stmts {
+            all.visit_stmt(stmt);
+            ev.visit_stmt(stmt);
         }
-        calls[i] = targets(&all, &index, i);
-        for j in targets(&eager, &index, i) {
-            hard[j].push(i);
+        uses.push(all.first_uses());
+        eager.push(ev.first_uses().into_iter().map(|(j, _)| j).collect());
+        if ev.effects {
+            effectful.push(i);
+        }
+        calls_self[i] = ev.calls_self;
+    }
+    let calls: Vec<Vec<usize>> =
+        uses.iter().map(|u| u.iter().map(|&(j, _)| j).collect()).collect();
+
+    // A name used at definition time may be called then (a decorator, a
+    // metaclass, a base class's __init_subclass__, a default value), and its
+    // body may use further names. So everything reachable from a
+    // definition-time reference must be defined first. A decorator may also
+    // call the definition itself, so for a definition with a decorator not
+    // known to be inert, its own references count too.
+    let mut hard: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut seen = vec![usize::MAX; n];
+    let mut stack = Vec::new();
+    for i in 0..n {
+        stack.extend(eager[i].iter().copied());
+        if calls_self[i] {
+            stack.extend(calls[i].iter().copied());
+        }
+        while let Some(j) = stack.pop() {
+            if seen[j] == i {
+                continue;
+            }
+            seen[j] = i;
+            if j != i {
+                hard[j].push(i);
+            }
+            stack.extend(calls[j].iter().copied());
         }
     }
 
+    // Definitions that run code when they execute (registration by a
+    // metaclass or decorator, for example) may observe each other's order,
+    // so they keep their original relative order.
+    for w in effectful.windows(2) {
+        hard[w[0]].push(w[1]);
+    }
+
     let depth = call_depth(&calls);
-    let key = |i: usize| (!is_public(&items[i].name, public_names), depth[i], i);
-    if std::env::var_os("PYRAMID_DEBUG").is_some() {
+    let key = |i: usize| (!is_public(items[i].name, public_names), depth[i]);
+    if debug_enabled() {
         eprintln!("run lines {}..={}", items[0].start + 1, items[n - 1].end + 1);
         for (i, it) in items.iter().enumerate() {
-            let hard_after: Vec<&str> = hard[i].iter().map(|&j| items[j].name.as_str()).collect();
-            let callees: Vec<&str> = calls[i].iter().map(|&j| items[j].name.as_str()).collect();
-            eprintln!("{} {:?} calls={callees:?} before={hard_after:?}", it.name, key(i));
+            let after: Vec<&str> = hard[i].iter().map(|&j| items[j].name).collect();
+            let callees: Vec<&str> = calls[i].iter().map(|&j| items[j].name).collect();
+            eprintln!("{} {:?} calls={callees:?} before={after:?}", it.name, key(i));
         }
     }
-    let order = constrained_order(n, &hard, key).ok_or_else(|| {
+    let order = reading_order(n, &hard, &uses, key).ok_or_else(|| {
         format!("line {first_line}: circular definition-time references; run left unchanged")
     })?;
 
@@ -315,24 +382,12 @@ fn reorder_run(
         if k > 0 {
             out.push_str(&sep);
         }
-        for line in &lines[items[i].start..=items[i].end] {
-            out.push_str(line);
-        }
+        out.push_str(lines.span(items[i].start, items[i].end));
         if !out.ends_with('\n') {
             out.push('\n');
         }
     }
     Ok(Some((items[0].start, items[n - 1].end, out)))
-}
-
-fn targets(refs: &HashSet<String>, index: &HashMap<&str, usize>, me: usize) -> Vec<usize> {
-    let mut v: Vec<usize> = refs
-        .iter()
-        .filter_map(|r| index.get(r.as_str()).copied())
-        .filter(|&j| j != me)
-        .collect();
-    v.sort_unstable();
-    v
 }
 
 /// The most common number of blank lines between items in the run (ties go
@@ -435,11 +490,15 @@ fn tarjan(adj: &[Vec<usize>]) -> (Vec<usize>, usize) {
     (s.comp, s.n_comps)
 }
 
-/// Topological order of `before` (u must precede each v in before[u]),
-/// choosing the smallest key among the available items at each step.
-fn constrained_order<K: Ord>(
+/// Topological order of `before` (u must precede each v in before[u]).
+/// At each step the available item with the smallest `key` is placed; ties go
+/// to the item whose first reference, reading the items already placed from
+/// the top, comes first (`uses[u]` lists (item, offset) references made by u),
+/// then to original order.
+fn reading_order<K: Ord>(
     n: usize,
     before: &[Vec<usize>],
+    uses: &[Vec<(usize, usize)>],
     key: impl Fn(usize) -> K,
 ) -> Option<Vec<usize>> {
     let mut indeg = vec![0usize; n];
@@ -448,164 +507,244 @@ fn constrained_order<K: Ord>(
             indeg[v] += 1;
         }
     }
-    let mut ready: BTreeSet<(K, usize)> =
-        (0..n).filter(|&i| indeg[i] == 0).map(|i| (key(i), i)).collect();
+    let mut first_use: Vec<Option<(usize, usize)>> = vec![None; n];
+    let mut ready: Vec<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
     let mut order = Vec::with_capacity(n);
-    while let Some((_, u)) = ready.pop_first() {
+    while !ready.is_empty() {
+        let rank = |v: usize| (key(v), first_use[v].unwrap_or((usize::MAX, 0)), v);
+        let (k, _) = ready
+            .iter()
+            .enumerate()
+            .min_by(|a, b| rank(*a.1).cmp(&rank(*b.1)))
+            .unwrap();
+        let u = ready.swap_remove(k);
+        let pos = order.len();
         order.push(u);
+        for &(v, off) in &uses[u] {
+            if first_use[v].is_none() {
+                first_use[v] = Some((pos, off));
+            }
+        }
         for &v in &before[u] {
             indeg[v] -= 1;
             if indeg[v] == 0 {
-                ready.insert((key(v), v));
+                ready.push(v);
             }
         }
     }
     (order.len() == n).then_some(order)
 }
 
+
 // ---------------------------------------------------------------------------
 // Name references
 
-/// Every name the definition refers to, at any depth.
-fn all_refs(ctx: &Ctx, node: Node, out: &mut HashSet<String>) {
-    match node.kind() {
-        "import_statement" | "import_from_statement" | "future_import_statement" => {}
-        "identifier" => add_ref(ctx, node, out),
-        _ => {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                all_refs(ctx, child, out);
+/// Collects references to the items of a run. With `eager` set it only
+/// follows the parts of a definition that Python evaluates when the
+/// definition statement executes.
+struct Refs<'i, 'n> {
+    index: &'i FxHashMap<&'n str, usize>,
+    me: usize,
+    eager: bool,
+    future_annotations: bool,
+    /// (item, byte offset of a reference), in visiting order.
+    found: Vec<(usize, usize)>,
+    /// Whether the definition runs code when it executes (eager mode only).
+    effects: bool,
+    /// Whether a decorator may call the definition itself.
+    calls_self: bool,
+}
+
+impl<'i, 'n> Refs<'i, 'n> {
+    fn new(index: &'i FxHashMap<&'n str, usize>, me: usize, eager: bool, future: bool) -> Self {
+        Refs { index, me, eager, future_annotations: future, found: Vec::new(), effects: false, calls_self: false }
+    }
+
+    /// Each referenced item once, with the offset of its first reference.
+    fn first_uses(&mut self) -> Vec<(usize, usize)> {
+        let mut v = std::mem::take(&mut self.found);
+        v.sort_unstable();
+        v.dedup_by_key(|&mut (j, _)| j);
+        v
+    }
+
+    fn lazy<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = std::mem::replace(&mut self.eager, false);
+        let r = f(self);
+        self.eager = saved;
+        r
+    }
+
+    fn annotation(&mut self, e: Option<&Expr>) {
+        if let Some(e) = e {
+            if !self.future_annotations {
+                self.visit_expr(e);
             }
+        }
+    }
+
+    fn decorators(&mut self, list: &[Decorator]) {
+        for d in list {
+            if !is_inert_decorator(&d.expression) {
+                self.effects = true;
+                self.calls_self = true;
+            }
+            self.lazy(|s| s.visit_expr(&d.expression));
+        }
+    }
+
+    fn eager_function<'a>(&mut self, f: &'a StmtFunctionDef) {
+        self.decorators(&f.decorator_list);
+        let p = &f.parameters;
+        for pd in p.posonlyargs.iter().chain(&p.args).chain(&p.kwonlyargs) {
+            if let Some(d) = &pd.default {
+                self.visit_expr(d);
+            }
+            self.annotation(pd.parameter.annotation.as_deref());
+        }
+        for v in [&p.vararg, &p.kwarg].into_iter().flatten() {
+            self.annotation(v.annotation.as_deref());
+        }
+        self.annotation(f.returns.as_deref());
+    }
+
+    fn eager_class<'a>(&mut self, c: &'a StmtClassDef) {
+        // A metaclass or a base class's __init_subclass__ may run code.
+        self.effects |=
+            c.arguments.as_ref().is_some_and(|a| !a.args.is_empty() || !a.keywords.is_empty());
+        self.decorators(&c.decorator_list);
+        if let Some(args) = &c.arguments {
+            self.visit_arguments(args);
+        }
+        for stmt in &c.body {
+            self.visit_stmt(stmt);
         }
     }
 }
 
-/// The names evaluated when the definition statement executes.
-fn eager_refs(ctx: &Ctx, node: Node, out: &mut HashSet<String>) {
-    let mut cursor = node.walk();
-    match node.kind() {
-        "decorated_definition" => {
-            for child in node.named_children(&mut cursor) {
-                if child.kind() == "decorator" {
-                    all_refs(ctx, child, out);
-                } else {
-                    eager_refs(ctx, child, out);
-                }
-            }
+/// Standard decorators that neither call the decorated object nor register
+/// it anywhere when the definition executes.
+fn is_inert_decorator(expr: &Expr) -> bool {
+    let target = match expr {
+        Expr::Call(c) => &*c.func,
+        e => e,
+    };
+    let name = match target {
+        Expr::Name(n) => n.id.as_str(),
+        Expr::Attribute(a) => a.attr.as_str(),
+        _ => return false,
+    };
+    matches!(
+        name,
+        "overload" | "override" | "final" | "property" | "cached_property" | "setter"
+            | "getter" | "deleter" | "staticmethod" | "classmethod" | "abstractmethod"
+            | "cache" | "lru_cache" | "wraps" | "dataclass" | "total_ordering"
+            | "contextmanager" | "asynccontextmanager" | "runtime_checkable" | "fixture"
+            | "no_type_check" | "deprecated"
+    )
+}
+
+impl<'a> Visitor<'a> for Refs<'_, '_> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if !self.eager {
+            return visitor::walk_stmt(self, stmt);
         }
-        "function_definition" => {
-            if let Some(params) = node.child_by_field_name("parameters") {
-                let mut c2 = params.walk();
-                for p in params.named_children(&mut c2) {
-                    if let Some(v) = p.child_by_field_name("value") {
-                        eager_refs(ctx, v, out);
-                    }
-                    if !ctx.future_annotations {
-                        if let Some(t) = p.child_by_field_name("type") {
-                            eager_refs(ctx, t, out);
+        match stmt {
+            Stmt::FunctionDef(f) => self.eager_function(f),
+            Stmt::ClassDef(c) => self.eager_class(c),
+            Stmt::AnnAssign(a) => {
+                self.visit_expr(&a.target);
+                if let Some(v) = &a.value {
+                    self.visit_expr(v);
+                }
+                self.annotation(Some(&a.annotation));
+            }
+            _ => visitor::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Name(n) => {
+                if n.ctx == ExprContext::Load {
+                    if let Some(&j) = self.index.get(n.id.as_str()) {
+                        if j != self.me {
+                            self.found.push((j, n.range.start().to_usize()));
                         }
                     }
                 }
             }
-            if !ctx.future_annotations {
-                if let Some(t) = node.child_by_field_name("return_type") {
-                    eager_refs(ctx, t, out);
-                }
+            Expr::Lambda(_) if self.eager => {}
+            Expr::Call(_) if self.eager => {
+                self.effects = true;
+                visitor::walk_expr(self, expr);
             }
+            _ => visitor::walk_expr(self, expr),
         }
-        "class_definition" => {
-            if let Some(bases) = node.child_by_field_name("superclasses") {
-                eager_refs(ctx, bases, out);
-            }
-            if let Some(body) = node.child_by_field_name("body") {
-                for stmt in body.named_children(&mut cursor) {
-                    eager_refs(ctx, stmt, out);
-                }
-            }
-        }
-        "lambda" => {}
-        "assignment" if ctx.future_annotations => {
-            for field in ["left", "right"] {
-                if let Some(c) = node.child_by_field_name(field) {
-                    eager_refs(ctx, c, out);
-                }
-            }
-        }
-        "identifier" => add_ref(ctx, node, out),
-        "import_statement" | "import_from_statement" => {}
-        _ => {
-            for child in node.named_children(&mut cursor) {
-                eager_refs(ctx, child, out);
-            }
-        }
-    }
-}
-
-fn add_ref(ctx: &Ctx, node: Node, out: &mut HashSet<String>) {
-    if is_reference(node) {
-        if let Ok(t) = node.utf8_text(ctx.src.as_bytes()) {
-            out.insert(t.to_string());
-        }
-    }
-}
-
-/// False for identifiers that bind or label a name rather than read one.
-fn is_reference(node: Node) -> bool {
-    let Some(parent) = node.parent() else { return true };
-    let is_field = |field: &str| parent.child_by_field_name(field).is_some_and(|c| c.id() == node.id());
-    match parent.kind() {
-        "attribute" => !is_field("attribute"),
-        "keyword_argument" => !is_field("name"),
-        "function_definition" | "class_definition" => !is_field("name"),
-        "default_parameter" | "typed_default_parameter" => !is_field("name"),
-        "parameters" | "lambda_parameters" | "typed_parameter" | "list_splat_pattern"
-        | "dictionary_splat_pattern" | "type_parameter" => false,
-        _ => true,
     }
 }
 
 // ---------------------------------------------------------------------------
 // Text handling
 
-fn parse(src: &str) -> Result<tree_sitter::Tree, Error> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_python::LANGUAGE.into())
-        .map_err(|e| Error(format!("loading Python grammar: {e}")))?;
-    let tree = parser.parse(src, None).ok_or_else(|| Error("parser failed".into()))?;
-    if tree.root_node().has_error() {
-        let line = first_error(tree.root_node()).map_or(0, |n| n.start_position().row + 1);
-        return Err(Error(format!("syntax error near line {line}; file left unchanged")));
+/// Line boundaries of the source; lines keep their terminators.
+struct Lines<'s> {
+    src: &'s str,
+    starts: Vec<usize>,
+}
+
+impl<'s> Lines<'s> {
+    fn new(src: &'s str) -> Self {
+        let mut starts = Vec::with_capacity(src.len() / 32);
+        starts.push(0);
+        starts.extend(src.bytes().enumerate().filter(|&(_, b)| b == b'\n').map(|(i, _)| i + 1));
+        if starts.last() == Some(&src.len()) && src.len() > 0 {
+            starts.pop();
+        }
+        Lines { src, starts }
     }
-    Ok(tree)
-}
 
-fn first_error(node: Node) -> Option<Node> {
-    if node.is_error() || node.is_missing() {
-        return Some(node);
+    fn len(&self) -> usize {
+        if self.src.is_empty() { 0 } else { self.starts.len() }
     }
-    let mut cursor = node.walk();
-    let children: Vec<Node> = node.children(&mut cursor).collect();
-    children.into_iter().filter(|c| c.has_error()).find_map(first_error)
+
+    fn row(&self, offset: TextSize) -> usize {
+        self.starts.partition_point(|&s| s <= offset.to_usize()) - 1
+    }
+
+    /// Lines `first..=last` as one slice.
+    fn span(&self, first: usize, last: usize) -> &'s str {
+        let end = self.starts.get(last + 1).copied().unwrap_or(self.src.len());
+        &self.src[self.starts[first]..end]
+    }
+
+    fn line(&self, row: usize) -> &'s str {
+        self.span(row, row)
+    }
 }
 
-/// Lines including their terminators.
-fn split_lines(src: &str) -> Vec<&str> {
-    src.split_inclusive('\n').collect()
+fn parse(src: &str, lines: &Lines) -> Result<Vec<Stmt>, Error> {
+    match ruff_python_parser::parse_module(src) {
+        Ok(parsed) => Ok(parsed.into_suite().into_iter().collect()),
+        Err(e) => {
+            let line = lines.row(e.location.start()) + 1;
+            Err(Error(format!("syntax error near line {line}: {}; file left unchanged", e.error)))
+        }
+    }
 }
 
-fn apply_replacements(src: &str, lines: &[&str], reps: &[(usize, usize, String)]) -> String {
+fn apply_replacements(src: &str, lines: &Lines, reps: &[(usize, usize, String)]) -> String {
     let mut out = String::with_capacity(src.len() + 64);
-    let mut line = 0;
+    let mut row = 0;
     for (start, end, text) in reps {
-        for l in &lines[line..*start] {
-            out.push_str(l);
+        if *start > row {
+            out.push_str(lines.span(row, start - 1));
         }
         out.push_str(text);
-        line = end + 1;
+        row = end + 1;
     }
-    for l in &lines[line.min(lines.len())..] {
-        out.push_str(l);
+    if row < lines.len() {
+        out.push_str(lines.span(row, lines.len() - 1));
     }
     if !src.ends_with('\n') && out.ends_with('\n') {
         out.pop();
@@ -613,31 +752,31 @@ fn apply_replacements(src: &str, lines: &[&str], reps: &[(usize, usize, String)]
     out
 }
 
-/// The output must parse, contain the same non-blank lines, and keep every
-/// statement other than a definition unchanged and in the same order.
-fn verify(before: &str, after: &str) -> Result<(), Error> {
-    let tree = parse(after).map_err(|e| Error(format!("internal error, output does not parse: {e}")))?;
-    let before_tree = parse(before)?;
-    let fixed = |root: Node, src: &str| -> Vec<String> {
-        let mut cursor = root.walk();
-        let v = root
-            .named_children(&mut cursor)
-            .filter(|c| !is_definition(*c) && c.kind() != "comment")
-            .map(|c| c.utf8_text(src.as_bytes()).unwrap_or("").to_string())
-            .collect();
-        v
-    };
-    if fixed(before_tree.root_node(), before) != fixed(tree.root_node(), after) {
+/// The output must parse and keep every statement other than a definition
+/// unchanged and in the same order.
+fn verify(before: &str, before_suite: &[Stmt], after: &str) -> Result<(), Error> {
+    let after_suite = ruff_python_parser::parse_module(after)
+        .map_err(|e| Error(format!("internal error, output does not parse: {}", e.error)))?
+        .into_suite();
+    fn fixed<'s>(suite: &'s [Stmt], src: &'s str) -> impl Iterator<Item = &'s str> {
+        suite.iter().filter(|s| !is_definition(s)).map(move |s| &src[s.range()])
+    }
+    if !fixed(before_suite, before).eq(fixed(&after_suite, after)) {
         return Err(Error("internal error, non-definition statements moved".into()));
     }
-    let norm = |s: &str| {
-        let mut v: Vec<&str> =
-            s.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect();
-        v.sort_unstable();
-        v.into_iter().map(str::to_string).collect::<Vec<_>>()
-    };
-    if norm(before) != norm(after) {
-        return Err(Error("internal error, output lines differ from input".into()));
-    }
     Ok(())
+}
+
+/// An order-independent digest of the non-blank lines: their count and the
+/// wrapping sum of their hashes.
+fn line_multiset(s: &str) -> (usize, u64) {
+    let mut n = 0;
+    let mut sum = 0u64;
+    for l in s.lines().map(str::trim_end).filter(|l| !l.is_empty()) {
+        let mut h = FxBuildHasher.build_hasher();
+        l.hash(&mut h);
+        sum = sum.wrapping_add(h.finish());
+        n += 1;
+    }
+    (n, sum)
 }
