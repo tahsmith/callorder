@@ -3,6 +3,11 @@ name = "pyramid"
 version = "0.1.0"
 edition = "2024"
 description = "Reorder top-level Python definitions: public first, then callers before callees."
+license = "MIT"
+repository = "https://github.com/tahsmith/pyramid"
+readme = "README.md"
+keywords = ["python", "refactoring", "formatter", "call-graph"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 ruff_python_ast = "0.0.25"
