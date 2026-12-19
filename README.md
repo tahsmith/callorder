@@ -4,11 +4,36 @@
 
 Reorders the top-level functions and classes of Python 3.12+ files so that a
 module reads from the top down: public definitions first, each definition
-above the definitions it uses, and the most deeply nested helpers last.
+above the definitions it uses, and the most deeply nested helpers last. This
+puts the most important code first, which makes modules easier for people and
+coding agents to read (see [Why](#why)).
 
 It changes only the order of definitions, not their text, and it keeps every
 ordering that Python can observe when the module runs (see
 [What does not move](#what-does-not-move)).
+
+## Why
+
+A module in this order is structured like a news article written as an
+inverted pyramid: the most important information comes first, and each part
+below adds detail to what is above it. The public interface is at the top,
+then the helpers it calls, then the helpers those call.
+
+This makes a module easier to read for both people and coding agents:
+
+- **Reading from the top gives the most useful part first.** The first screen,
+  or the first slice of lines an agent reads, shows what the module provides
+  and how it is composed. A reader can stop once they have enough detail.
+- **Each name is explained below where it is used.** When a reader reaches a
+  call to `_helper`, its definition is further down, in the direction they are
+  already reading, not somewhere above that they have passed.
+- **Agents read files in slices.** A coding agent typically opens a file at
+  the top, reads a range of lines, and uses grep to find a name and read the
+  lines around it. With callers above callees, a match on a definition is
+  followed by the code it depends on, so the next slice down continues it
+  instead of jumping back up the file.
+- **The order is consistent across a codebase.** A reader who knows the rule
+  knows where to look for a definition without searching.
 
 ## Example
 

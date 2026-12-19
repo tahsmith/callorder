@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "callorder"
-description = "Reorder top-level Python definitions top-down: public first, callers above callees, without changing behaviour."
+description = "Order Python modules top-down, most important code first: public definitions, then callers above callees. Easier for people and coding agents to read."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

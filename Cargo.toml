@@ -2,7 +2,7 @@
 name = "callorder"
 version = "0.1.0"
 edition = "2024"
-description = "Reorder top-level Python definitions: public first, then callers before callees."
+description = "Order Python modules top-down, most important code first: public definitions, then callers above callees. Easier for people and coding agents to read."
 license = "MIT"
 repository = "https://github.com/tahsmith/callorder"
 readme = "README.md"
