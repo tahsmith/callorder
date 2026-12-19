@@ -46,8 +46,8 @@ jobs:
     strategy:
       matrix:
         include:
-          - { runner: macos-13, target: x86_64 }
-          - { runner: macos-14, target: aarch64 }
+          - { runner: macos-latest, target: x86_64 } # cross-compiled
+          - { runner: macos-latest, target: aarch64 }
     steps:
       - uses: actions/checkout@v4
       - uses: PyO3/maturin-action@v1
@@ -55,6 +55,7 @@ jobs:
           target: ${{ matrix.target }}
           args: --release --out dist
       - name: Test the wheel
+        if: matrix.target == 'aarch64'
         run: |
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install dist/*.whl
