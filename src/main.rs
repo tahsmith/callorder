@@ -22,6 +22,7 @@ Files are rewritten in place unless an option is given.
              those the normal mode leaves in place because moving them
              might change behaviour; change nothing; exit 1 if any
   --verify   also re-parse each changed file and compare its other statements
+  --version  print the version
 ";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -42,6 +43,10 @@ fn main() -> ExitCode {
             "--stdout" => mode = Mode::Stdout,
             "--strict" => mode = Mode::Strict,
             "--verify" => full_check = true,
+            "--version" => {
+                println!("callorder {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return ExitCode::SUCCESS;

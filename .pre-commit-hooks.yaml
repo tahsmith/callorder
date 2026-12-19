@@ -1,0 +1,13 @@
+- id: callorder
+  name: callorder
+  description: Reorder top-level Python definitions top-down.
+  entry: callorder
+  language: rust
+  types: [python]
+
+- id: callorder-check
+  name: callorder (check)
+  description: Report Python files whose top-level definitions are out of order.
+  entry: callorder --check
+  language: rust
+  types: [python]

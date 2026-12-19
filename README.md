@@ -72,8 +72,43 @@ def _read(path):
 
 ## Install
 
+With pip, pipx or uv (prebuilt binaries for Linux, macOS and Windows):
+
+```
+pip install callorder
+pipx install callorder
+uv tool install callorder
+```
+
+Or with Cargo:
+
 ```
 cargo install --git https://github.com/tahsmith/callorder
+```
+
+### pre-commit
+
+```yaml
+repos:
+  - repo: https://github.com/tahsmith/callorder
+    rev: v0.1.0
+    hooks:
+      - id: callorder          # reorder files
+      # - id: callorder-check  # or only report files that would change
+```
+
+pre-commit compiles the hook from source on first use, installing Rust if
+needed; this takes a minute or two. To use an installed `callorder` instead:
+
+```yaml
+repos:
+  - repo: local
+    hooks:
+      - id: callorder
+        name: callorder
+        entry: callorder
+        language: system
+        types: [python]
 ```
 
 ## Usage

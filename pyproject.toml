@@ -1,0 +1,29 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "callorder"
+description = "Reorder top-level Python definitions top-down: public first, callers above callees, without changing behaviour."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.8"
+keywords = ["python", "refactoring", "formatter", "call-graph"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Quality Assurance",
+]
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/tahsmith/callorder"
+Issues = "https://github.com/tahsmith/callorder/issues"
+
+[tool.maturin]
+bindings = "bin"
+strip = true
