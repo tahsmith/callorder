@@ -1,10 +1,10 @@
 [package]
-name = "pyramid"
+name = "callorder"
 version = "0.1.0"
 edition = "2024"
 description = "Reorder top-level Python definitions: public first, then callers before callees."
 license = "MIT"
-repository = "https://github.com/tahsmith/pyramid"
+repository = "https://github.com/tahsmith/callorder"
 readme = "README.md"
 keywords = ["python", "refactoring", "formatter", "call-graph"]
 categories = ["command-line-utilities", "development-tools"]

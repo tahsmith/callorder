@@ -1,5 +1,5 @@
 //! Reorder the top-level functions and classes of a Python module into a
-//! "pyramid": public definitions first, then the remaining definitions in
+//! top-down order: public definitions first, then the remaining definitions in
 //! call-graph order, so that each definition appears above the definitions
 //! it references and the most deeply nested helpers come last.
 //!
@@ -94,6 +94,184 @@ pub fn reorder_with(src: &str, full_check: bool) -> Result<Outcome, Error> {
     }
     let changed = text != src;
     Ok(Outcome { text, changed, warnings })
+}
+
+// ---------------------------------------------------------------------------
+// Strict mode
+
+/// A pair of top-level definitions in the wrong order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation {
+    pub kind: Kind,
+    /// 1-based line of the definition that belongs higher.
+    pub line: usize,
+    pub name: String,
+    /// The definition above it that belongs lower.
+    pub above: String,
+    pub above_line: usize,
+    pub reason: Reason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// `name` uses `above`, which is defined above it.
+    CallerBelow,
+    /// `name` is public and `above` is private.
+    PublicBelow,
+}
+
+/// Why the normal mode does or does not fix a violation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reason {
+    /// The normal mode fixes it.
+    Fixable,
+    /// A statement that is not a definition (at this line) lies between them.
+    Separated(usize),
+    /// `above` is used, directly or through other definitions, when `name`
+    /// is defined.
+    DefinitionTime,
+    /// Both run code when they are defined, so their order may be observable.
+    SideEffects,
+    /// The run they are in is left unchanged for this reason.
+    RunUnchanged(String),
+    /// Constraints on other definitions place them this way.
+    Placement,
+}
+
+impl std::fmt::Display for Violation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (name, above, line) = (&self.name, &self.above, self.above_line);
+        match self.kind {
+            Kind::CallerBelow => write!(f, "`{name}` uses `{above}`, which is above it (line {line})")?,
+            Kind::PublicBelow => write!(f, "public `{name}` is below private `{above}` (line {line})")?,
+        }
+        match &self.reason {
+            Reason::Fixable => write!(f, "; fixed by the normal mode"),
+            Reason::Separated(l) => write!(f, "; not moved past the statement at line {l}"),
+            Reason::DefinitionTime => write!(f, "; not moved: `{above}` is used when `{name}` is defined"),
+            Reason::SideEffects => {
+                write!(f, "; not moved: both run code when defined, so their order may be observable")
+            }
+            Reason::RunUnchanged(w) => write!(f, "; not moved: {w}"),
+            Reason::Placement => write!(f, "; not moved: constraints on other definitions place them so"),
+        }
+    }
+}
+
+/// Report every pair of top-level definitions that breaks the ordering rules,
+/// whether or not the normal mode can fix it: a definition below one it uses
+/// (except within mutual recursion, and except a private definition using a
+/// public one), and a public definition below a private one (the first
+/// private definition above it). Each comes with the reason the normal mode
+/// leaves it in place, if it does.
+pub fn violations(src: &str) -> Result<Vec<Violation>, Error> {
+    let lines = Lines::new(src);
+    let suite = parse(src, &lines)?;
+    let ctx = Ctx { future_annotations: has_future_annotations(&suite) };
+    let public_names = dunder_all(&suite);
+    let units = top_level_units(&suite, &lines);
+
+    // All definitions in file order, with the run each belongs to.
+    let mut items: Vec<Item> = Vec::new();
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new(); // unit range, first item
+    let mut run_of: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < units.len() {
+        if !units[i].is_def {
+            i += 1;
+            continue;
+        }
+        let j = (i..units.len()).find(|&k| !units[k].is_def).unwrap_or(units.len());
+        runs.push((i, j, items.len()));
+        for it in group_items(&units[i..j], &lines) {
+            run_of.push(runs.len() - 1);
+            items.push(it);
+        }
+        i = j;
+    }
+    let n = items.len();
+    if n < 2 {
+        return Ok(Vec::new());
+    }
+
+    // References over the whole module. A name defined twice refers to the
+    // later definition.
+    let mut index: FxHashMap<&str, usize> = FxHashMap::with_capacity_and_hasher(n, FxBuildHasher);
+    for (k, it) in items.iter().enumerate() {
+        index.insert(it.name, k);
+    }
+    let g = reference_graph(&ctx, &items, &index);
+    let (comp, _) = tarjan(&g.calls);
+    let public: Vec<bool> = items.iter().map(|it| is_public(it.name, &public_names)).collect();
+
+    // What the normal mode does with each run.
+    let mut safe_pos: Vec<usize> = (0..n).collect();
+    let mut plans: Vec<Result<Option<Plan>, String>> = Vec::with_capacity(runs.len());
+    for (r, &(a, b, first)) in runs.iter().enumerate() {
+        let len = run_of.iter().filter(|&&x| x == r).count();
+        let isolated = (a == 0 || units[a - 1].end < units[a].start)
+            && (b == units.len() || units[b].start > units[b - 1].end);
+        let plan = if len < 2 {
+            Ok(None)
+        } else if !isolated {
+            Err("run shares a line with another statement".to_string())
+        } else {
+            plan_run(&ctx, &public_names, &units[a..b], &lines).map(Some)
+        };
+        if let Ok(Some(Plan { order: Some(order), .. })) = &plan {
+            for (p, &k) in order.iter().enumerate() {
+                safe_pos[first + k] = first + p;
+            }
+        }
+        plans.push(plan);
+    }
+
+    let reason = |d: usize, e: usize| -> Reason {
+        let (rd, re) = (run_of[d], run_of[e]);
+        if safe_pos[d] < safe_pos[e] {
+            return Reason::Fixable;
+        }
+        if rd != re {
+            let barrier = units[runs[re].1].stmt.range().start();
+            return Reason::Separated(lines.row(barrier) + 1);
+        }
+        let first = runs[rd].2;
+        match &plans[rd] {
+            Err(w) => {
+                let w = w.split_once(": ").map_or(w.as_str(), |(_, r)| r);
+                Reason::RunUnchanged(w.trim_end_matches("; run left unchanged").to_string())
+            }
+            Ok(Some(plan)) => match plan.constraints.path(e - first, d - first) {
+                Some(true) => Reason::DefinitionTime,
+                Some(false) => Reason::SideEffects,
+                None => Reason::Placement,
+            },
+            Ok(None) => Reason::RunUnchanged("single definition".to_string()),
+        }
+    };
+    let violation = |kind, d: usize, e: usize| Violation {
+        kind,
+        line: items[d].line + 1,
+        name: items[d].name.to_string(),
+        above: items[e].name.to_string(),
+        above_line: items[e].line + 1,
+        reason: reason(d, e),
+    };
+
+    let mut out = Vec::new();
+    for d in 0..n {
+        if public[d] {
+            if let Some(e) = (0..d).find(|&e| !public[e]) {
+                out.push(violation(Kind::PublicBelow, d, e));
+            }
+        }
+        for &e in &g.calls[d] {
+            if e < d && comp[e] != comp[d] && (public[e] == public[d] || public[d]) {
+                out.push(violation(Kind::CallerBelow, d, e));
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -230,7 +408,7 @@ fn is_public(name: &str, public_names: &Option<HashSet<String>>) -> bool {
 
 fn debug_enabled() -> bool {
     static DEBUG: OnceLock<bool> = OnceLock::new();
-    *DEBUG.get_or_init(|| std::env::var_os("PYRAMID_DEBUG").is_some())
+    *DEBUG.get_or_init(|| std::env::var_os("CALLORDER_DEBUG").is_some())
 }
 
 // ---------------------------------------------------------------------------
@@ -241,20 +419,39 @@ fn debug_enabled() -> bool {
 struct Item<'a> {
     name: &'a str,
     stmts: Vec<&'a Stmt>,
+    /// First line, including leading comments.
     start: usize,
+    /// Line of the first `def`, `class` or decorator.
+    line: usize,
     end: usize,
 }
 
-fn reorder_run(
-    ctx: &Ctx,
-    public_names: &Option<HashSet<String>>,
-    run: &[Unit],
-    lines: &Lines,
-) -> Result<Option<(usize, usize, String)>, String> {
-    let first_line = run[0].start + 1;
+/// Consecutive definitions of one group, with same-name definitions merged.
+fn group_items<'a>(run: &[Unit<'a>], lines: &Lines) -> Vec<Item<'a>> {
+    let mut items: Vec<Item> = Vec::new();
+    for u in run {
+        let name = def_name(u.stmt);
+        match items.last_mut() {
+            Some(last) if last.name == name => {
+                last.stmts.push(u.stmt);
+                last.end = u.end;
+            }
+            _ => items.push(Item {
+                name,
+                stmts: vec![u.stmt],
+                start: u.start,
+                line: lines.row(u.stmt.range().start()),
+                end: u.end,
+            }),
+        }
+    }
+    items
+}
 
-    // Each definition must occupy whole lines: it starts at column 0 and
-    // only a comment may follow it on its last line.
+/// Each definition must occupy whole lines: it starts at column 0 and only a
+/// comment may follow it on its last line.
+fn check_whole_lines(run: &[Unit], lines: &Lines) -> Result<(), String> {
+    let first_line = run[0].start + 1;
     for w in run.windows(2) {
         if w[1].start <= w[0].end {
             return Err(format!("line {first_line}: definitions share a line; run left unchanged"));
@@ -274,24 +471,146 @@ fn reorder_run(
             ));
         }
     }
+    Ok(())
+}
 
-    let mut items: Vec<Item> = Vec::new();
-    for u in run {
-        let name = def_name(u.stmt);
-        match items.last_mut() {
-            Some(last) if last.name == name => {
-                last.stmts.push(u.stmt);
-                last.end = u.end;
+/// References between items.
+struct Graph {
+    /// uses[i]: (item, offset of first reference) for every item i refers to.
+    uses: Vec<Vec<(usize, usize)>>,
+    calls: Vec<Vec<usize>>,
+    /// eager[i]: items i refers to when its definition executes.
+    eager: Vec<Vec<usize>>,
+    /// Items that run code when their definition executes, in order.
+    effectful: Vec<usize>,
+    /// Items with a decorator that may call the item itself.
+    calls_self: Vec<bool>,
+}
+
+fn reference_graph(ctx: &Ctx, items: &[Item], index: &FxHashMap<&str, usize>) -> Graph {
+    let n = items.len();
+    let mut g = Graph {
+        uses: Vec::with_capacity(n),
+        calls: Vec::with_capacity(n),
+        eager: Vec::with_capacity(n),
+        effectful: Vec::new(),
+        calls_self: vec![false; n],
+    };
+    for (i, it) in items.iter().enumerate() {
+        let mut all = Refs::new(index, i, false, ctx.future_annotations);
+        let mut ev = Refs::new(index, i, true, ctx.future_annotations);
+        for &stmt in &it.stmts {
+            all.visit_stmt(stmt);
+            ev.visit_stmt(stmt);
+        }
+        let uses = all.first_uses();
+        g.calls.push(uses.iter().map(|&(j, _)| j).collect());
+        g.uses.push(uses);
+        g.eager.push(ev.first_uses().into_iter().map(|(j, _)| j).collect());
+        if ev.effects {
+            g.effectful.push(i);
+        }
+        g.calls_self[i] = ev.calls_self;
+    }
+    g
+}
+
+/// Ordering constraints: `refs[u]` lists items that must follow u because
+/// they use u when defined; `effects[u]` lists items that must follow u
+/// because both run code when defined.
+struct Constraints {
+    refs: Vec<Vec<usize>>,
+    effects: Vec<Vec<usize>>,
+}
+
+impl Constraints {
+    fn new(g: &Graph) -> Self {
+        let n = g.calls.len();
+        // A name used at definition time may be called then (a decorator, a
+        // metaclass, a base class's __init_subclass__, a default value), and
+        // its body may use further names. So everything reachable from a
+        // definition-time reference must be defined first. A decorator may
+        // also call the definition itself, so for a definition with a
+        // decorator not known to be inert, its own references count too.
+        let mut refs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut seen = vec![usize::MAX; n];
+        let mut stack = Vec::new();
+        for i in 0..n {
+            stack.extend(g.eager[i].iter().copied());
+            if g.calls_self[i] {
+                stack.extend(g.calls[i].iter().copied());
             }
-            _ => items.push(Item { name, stmts: vec![u.stmt], start: u.start, end: u.end }),
+            while let Some(j) = stack.pop() {
+                if seen[j] == i {
+                    continue;
+                }
+                seen[j] = i;
+                if j != i {
+                    refs[j].push(i);
+                }
+                stack.extend(g.calls[j].iter().copied());
+            }
+        }
+        // Definitions that run code when they execute (registration by a
+        // metaclass or decorator, for example) may observe each other's
+        // order, so they keep their original relative order.
+        let mut effects: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for w in g.effectful.windows(2) {
+            effects[w[0]].push(w[1]);
+        }
+        Constraints { refs, effects }
+    }
+
+    fn combined(&self) -> Vec<Vec<usize>> {
+        self.refs.iter().zip(&self.effects).map(|(a, b)| a.iter().chain(b).copied().collect()).collect()
+    }
+
+    /// Whether `to` must follow `from`, and whether only definition-time
+    /// references (no side-effect ordering) are needed to show it.
+    fn path(&self, from: usize, to: usize) -> Option<bool> {
+        let reach = |edges: &dyn Fn(usize) -> Vec<usize>| {
+            let mut seen = vec![false; self.refs.len()];
+            let mut stack = vec![from];
+            while let Some(u) = stack.pop() {
+                if u == to {
+                    return true;
+                }
+                if !std::mem::replace(&mut seen[u], true) {
+                    stack.extend(edges(u));
+                }
+            }
+            false
+        };
+        if reach(&|u| self.refs[u].clone()) {
+            Some(true)
+        } else if reach(&|u| self.refs[u].iter().chain(&self.effects[u]).copied().collect()) {
+            Some(false)
+        } else {
+            None
         }
     }
-    if items.len() < 2 {
-        return Ok(None);
-    }
+}
 
-    let mut index: FxHashMap<&str, usize> =
-        FxHashMap::with_capacity_and_hasher(items.len(), FxBuildHasher);
+/// The safe order of one run: its items, the new order (None if unchanged)
+/// and the constraints that produced it.
+struct Plan<'a> {
+    items: Vec<Item<'a>>,
+    order: Option<Vec<usize>>,
+    constraints: Constraints,
+}
+
+fn plan_run<'a>(
+    ctx: &Ctx,
+    public_names: &Option<HashSet<String>>,
+    run: &[Unit<'a>],
+    lines: &Lines,
+) -> Result<Plan<'a>, String> {
+    let first_line = run[0].start + 1;
+    check_whole_lines(run, lines)?;
+    let items = group_items(run, lines);
+    let n = items.len();
+
+    let mut index: FxHashMap<&str, usize> = FxHashMap::with_capacity_and_hasher(n, FxBuildHasher);
     for (i, it) in items.iter().enumerate() {
         if index.insert(it.name, i).is_some() {
             return Err(format!(
@@ -301,82 +620,36 @@ fn reorder_run(
         }
     }
 
-    // uses[i]: (item, offset of first reference) for every item i refers to.
-    // eager[i]: items i refers to when its definition executes.
-    let n = items.len();
-    let mut uses: Vec<Vec<(usize, usize)>> = Vec::with_capacity(n);
-    let mut eager: Vec<Vec<usize>> = Vec::with_capacity(n);
-    let mut effectful: Vec<usize> = Vec::new();
-    let mut calls_self = vec![false; n];
-    for (i, it) in items.iter().enumerate() {
-        let mut all = Refs::new(&index, i, false, ctx.future_annotations);
-        let mut ev = Refs::new(&index, i, true, ctx.future_annotations);
-        for &stmt in &it.stmts {
-            all.visit_stmt(stmt);
-            ev.visit_stmt(stmt);
-        }
-        uses.push(all.first_uses());
-        eager.push(ev.first_uses().into_iter().map(|(j, _)| j).collect());
-        if ev.effects {
-            effectful.push(i);
-        }
-        calls_self[i] = ev.calls_self;
-    }
-    let calls: Vec<Vec<usize>> =
-        uses.iter().map(|u| u.iter().map(|&(j, _)| j).collect()).collect();
-
-    // A name used at definition time may be called then (a decorator, a
-    // metaclass, a base class's __init_subclass__, a default value), and its
-    // body may use further names. So everything reachable from a
-    // definition-time reference must be defined first. A decorator may also
-    // call the definition itself, so for a definition with a decorator not
-    // known to be inert, its own references count too.
-    let mut hard: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut seen = vec![usize::MAX; n];
-    let mut stack = Vec::new();
-    for i in 0..n {
-        stack.extend(eager[i].iter().copied());
-        if calls_self[i] {
-            stack.extend(calls[i].iter().copied());
-        }
-        while let Some(j) = stack.pop() {
-            if seen[j] == i {
-                continue;
-            }
-            seen[j] = i;
-            if j != i {
-                hard[j].push(i);
-            }
-            stack.extend(calls[j].iter().copied());
-        }
-    }
-
-    // Definitions that run code when they execute (registration by a
-    // metaclass or decorator, for example) may observe each other's order,
-    // so they keep their original relative order.
-    for w in effectful.windows(2) {
-        hard[w[0]].push(w[1]);
-    }
-
-    let depth = call_depth(&calls);
+    let g = reference_graph(ctx, &items, &index);
+    let constraints = Constraints::new(&g);
+    let hard = constraints.combined();
+    let depth = call_depth(&g.calls);
     let key = |i: usize| (!is_public(items[i].name, public_names), depth[i]);
     if debug_enabled() {
         eprintln!("run lines {}..={}", items[0].start + 1, items[n - 1].end + 1);
         for (i, it) in items.iter().enumerate() {
             let after: Vec<&str> = hard[i].iter().map(|&j| items[j].name).collect();
-            let callees: Vec<&str> = calls[i].iter().map(|&j| items[j].name).collect();
+            let callees: Vec<&str> = g.calls[i].iter().map(|&j| items[j].name).collect();
             eprintln!("{} {:?} calls={callees:?} before={after:?}", it.name, key(i));
         }
     }
-    let order = reading_order(n, &hard, &uses, key).ok_or_else(|| {
+    let order = reading_order(n, &hard, &g.uses, key).ok_or_else(|| {
         format!("line {first_line}: circular definition-time references; run left unchanged")
     })?;
+    let order = (!order.iter().copied().eq(0..n)).then_some(order);
+    Ok(Plan { items, order, constraints })
+}
 
-    if order.iter().copied().eq(0..n) {
-        return Ok(None);
-    }
-
-    let sep = "\n".repeat(blank_line_gap(&items));
+fn reorder_run(
+    ctx: &Ctx,
+    public_names: &Option<HashSet<String>>,
+    run: &[Unit],
+    lines: &Lines,
+) -> Result<Option<(usize, usize, String)>, String> {
+    let plan = plan_run(ctx, public_names, run, lines)?;
+    let Some(order) = plan.order else { return Ok(None) };
+    let items = &plan.items;
+    let sep = "\n".repeat(blank_line_gap(items));
     let mut out = String::new();
     for (k, &i) in order.iter().enumerate() {
         if k > 0 {
@@ -387,7 +660,7 @@ fn reorder_run(
             out.push('\n');
         }
     }
-    Ok(Some((items[0].start, items[n - 1].end, out)))
+    Ok(Some((items[0].start, items[items.len() - 1].end, out)))
 }
 
 /// The most common number of blank lines between items in the run (ties go
@@ -495,7 +768,7 @@ fn tarjan(adj: &[Vec<usize>]) -> (Vec<usize>, usize) {
 /// to the item whose first reference, reading the items already placed from
 /// the top, comes first (`uses[u]` lists (item, offset) references made by u),
 /// then to original order.
-fn reading_order<K: Ord>(
+fn reading_order<K: Ord + Clone>(
     n: usize,
     before: &[Vec<usize>],
     uses: &[Vec<(usize, usize)>],
@@ -507,11 +780,39 @@ fn reading_order<K: Ord>(
             indeg[v] += 1;
         }
     }
+
+    // An item that must precede others takes the best key among them, so a
+    // prerequisite of a high-priority item is placed just before it rather
+    // than after unrelated items.
+    let mut topo = Vec::with_capacity(n);
+    let mut deg = indeg.clone();
+    let mut stack: Vec<usize> = (0..n).filter(|&i| deg[i] == 0).collect();
+    while let Some(u) = stack.pop() {
+        topo.push(u);
+        for &v in &before[u] {
+            deg[v] -= 1;
+            if deg[v] == 0 {
+                stack.push(v);
+            }
+        }
+    }
+    if topo.len() != n {
+        return None;
+    }
+    let mut eff: Vec<K> = (0..n).map(&key).collect();
+    for &u in topo.iter().rev() {
+        for &v in &before[u] {
+            if eff[v] < eff[u] {
+                eff[u] = eff[v].clone();
+            }
+        }
+    }
+
     let mut first_use: Vec<Option<(usize, usize)>> = vec![None; n];
     let mut ready: Vec<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
     let mut order = Vec::with_capacity(n);
     while !ready.is_empty() {
-        let rank = |v: usize| (key(v), first_use[v].unwrap_or((usize::MAX, 0)), v);
+        let rank = |v: usize| (&eff[v], key(v), first_use[v].unwrap_or((usize::MAX, 0)), v);
         let (k, _) = ready
             .iter()
             .enumerate()

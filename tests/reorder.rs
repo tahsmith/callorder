@@ -1,4 +1,4 @@
-use pyramid::reorder;
+use callorder::reorder;
 
 fn run(src: &str) -> String {
     reorder(src).expect("reorder failed").text
@@ -455,4 +455,134 @@ def api():
     return _helper()
 ";
     assert_eq!(names(&run(src)), ["_helper", "api"]);
+}
+
+#[test]
+fn prerequisite_of_a_public_definition_is_placed_just_before_it() {
+    let src = "\
+def _read():
+    pass
+
+
+class _Base:
+    pass
+
+
+class Plugin(_Base):
+    pass
+";
+    assert_eq!(names(&run(src)), ["_Base", "Plugin", "_read"]);
+}
+
+mod strict {
+    use callorder::{violations, Kind, Reason};
+
+    fn report(src: &str) -> Vec<(Kind, String, String, Reason)> {
+        violations(src)
+            .unwrap()
+            .into_iter()
+            .map(|v| (v.kind, v.name, v.above, v.reason))
+            .collect()
+    }
+
+    #[test]
+    fn correct_order_has_no_violations() {
+        let src = "\
+def main():
+    _helper()
+
+
+def _helper():
+    pass
+";
+        assert!(report(src).is_empty());
+    }
+
+    #[test]
+    fn fixable_violations() {
+        let src = "\
+def _helper():
+    pass
+
+
+def main():
+    _helper()
+";
+        assert_eq!(
+            report(src),
+            [
+                (Kind::PublicBelow, "main".into(), "_helper".into(), Reason::Fixable),
+                (Kind::CallerBelow, "main".into(), "_helper".into(), Reason::Fixable),
+            ]
+        );
+    }
+
+    #[test]
+    fn separated_by_a_statement() {
+        let src = "\
+def _helper():
+    pass
+
+
+X = 1
+
+
+def main():
+    _helper()
+";
+        assert_eq!(
+            report(src)[1],
+            (Kind::CallerBelow, "main".into(), "_helper".into(), Reason::Separated(5))
+        );
+    }
+
+    #[test]
+    fn definition_time_reference() {
+        let src = "\
+def _deco(f):
+    return f
+
+
+@_deco
+def _api():
+    pass
+";
+        assert_eq!(
+            report(src),
+            [(Kind::CallerBelow, "_api".into(), "_deco".into(), Reason::DefinitionTime)]
+        );
+    }
+
+    #[test]
+    fn side_effects() {
+        let src = "\
+class _A(Base):
+    pass
+
+
+class B(Base):
+    pass
+";
+        assert_eq!(
+            report(src),
+            [(Kind::PublicBelow, "B".into(), "_A".into(), Reason::SideEffects)]
+        );
+    }
+
+    #[test]
+    fn private_using_public_and_mutual_recursion_are_not_violations() {
+        let src = "\
+def api():
+    pass
+
+
+def _odd(n):
+    return api() or _even(n)
+
+
+def _even(n):
+    return _odd(n)
+";
+        assert!(report(src).is_empty());
+    }
 }

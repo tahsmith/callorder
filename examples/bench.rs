@@ -23,7 +23,7 @@ fn main() {
         let _ = ruff_python_parser::parse_module(f);
         let p = t0.elapsed().as_secs_f64();
         let t0 = Instant::now();
-        let _ = pyramid::reorder(f);
+        let _ = callorder::reorder(f);
         per_file.push((t0.elapsed().as_secs_f64() - p, name.clone()));
     }
     per_file.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -38,14 +38,14 @@ fn main() {
     let t = Instant::now();
     let mut changed = 0;
     for (_, f) in &files {
-        if pyramid::reorder(f).is_ok_and(|o| o.changed) {
+        if callorder::reorder(f).is_ok_and(|o| o.changed) {
             changed += 1;
         }
     }
     let full = t.elapsed().as_secs_f64();
     let t = Instant::now();
     for (_, f) in &files {
-        let _ = pyramid::reorder_with(f, true);
+        let _ = callorder::reorder_with(f, true);
     }
     let unchecked = t.elapsed().as_secs_f64();
     println!(

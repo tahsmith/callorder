@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "\
-usage: pyramid [--check | --stdout] [--verify] PATH...
+usage: callorder [--check | --stdout | --strict] [--verify] PATH...
 
 Reorder top-level Python definitions: public names first, then callers above
 callees, so the most deeply nested helpers come last.
@@ -18,6 +18,9 @@ Files are rewritten in place unless an option is given.
 
   --check    report files that would change; exit 1 if any would
   --stdout   print the result instead of writing it (one file only)
+  --strict   report every definition that is out of order, including
+             those the normal mode leaves in place because moving them
+             might change behaviour; change nothing; exit 1 if any
   --verify   also re-parse each changed file and compare its other statements
 ";
 
@@ -26,6 +29,7 @@ enum Mode {
     Write,
     Check,
     Stdout,
+    Strict,
 }
 
 fn main() -> ExitCode {
@@ -36,6 +40,7 @@ fn main() -> ExitCode {
         match arg.as_str() {
             "--check" => mode = Mode::Check,
             "--stdout" => mode = Mode::Stdout,
+            "--strict" => mode = Mode::Strict,
             "--verify" => full_check = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
@@ -59,7 +64,13 @@ fn main() -> ExitCode {
             eprintln!("stdin: {e}");
             return ExitCode::from(2);
         }
-        return match pyramid::reorder_with(&src, full_check) {
+        if mode == Mode::Strict {
+            let r = strict_report("stdin", &src);
+            let _ = std::io::stdout().write_all(r.stdout.as_bytes());
+            let _ = std::io::stderr().write_all(r.stderr.as_bytes());
+            return if r.failed { ExitCode::from(2) } else if r.changed { ExitCode::from(1) } else { ExitCode::SUCCESS };
+        }
+        return match callorder::reorder_with(&src, full_check) {
             Ok(out) => {
                 for w in &out.warnings {
                     eprintln!("stdin: {w}");
@@ -94,7 +105,7 @@ fn main() -> ExitCode {
         let _ = out.write_all(r.stdout.as_bytes());
         let _ = err.write_all(r.stderr.as_bytes());
         failed |= r.failed;
-        would_change |= r.changed && mode == Mode::Check;
+        would_change |= r.changed && matches!(mode, Mode::Check | Mode::Strict);
     }
 
     if failed {
@@ -149,7 +160,10 @@ fn process(file: &Path, mode: Mode, full_check: bool) -> Report {
             return r;
         }
     };
-    let out = match pyramid::reorder_with(&src, full_check) {
+    if mode == Mode::Strict {
+        return strict_report(&name.to_string(), &src);
+    }
+    let out = match callorder::reorder_with(&src, full_check) {
         Ok(o) => o,
         Err(e) => {
             r.stderr = format!("{name}: {e}\n");
@@ -172,6 +186,24 @@ fn process(file: &Path, mode: Mode, full_check: bool) -> Report {
             }
         },
         _ => {}
+    }
+    r
+}
+
+/// One `path:line: message` line per violation; `changed` means any.
+fn strict_report(name: &str, src: &str) -> Report {
+    let mut r = Report::default();
+    match callorder::violations(src) {
+        Ok(vs) => {
+            for v in &vs {
+                r.stdout.push_str(&format!("{name}:{}: {v}\n", v.line));
+            }
+            r.changed = !vs.is_empty();
+        }
+        Err(e) => {
+            r.stderr = format!("{name}: {e}\n");
+            r.failed = true;
+        }
     }
     r
 }

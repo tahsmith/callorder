@@ -1,6 +1,6 @@
-# pyramid
+# callorder
 
-[![CI](https://github.com/tahsmith/pyramid/actions/workflows/ci.yml/badge.svg)](https://github.com/tahsmith/pyramid/actions/workflows/ci.yml)
+[![CI](https://github.com/tahsmith/callorder/actions/workflows/ci.yml/badge.svg)](https://github.com/tahsmith/callorder/actions/workflows/ci.yml)
 
 Reorders the top-level functions and classes of Python 3.12+ files so that a
 module reads from the top down: public definitions first, each definition
@@ -41,7 +41,7 @@ def main():
     print(load_config("config.json"))
 ```
 
-After `pyramid example.py`:
+After `callorder example.py`:
 
 ```python
 import json
@@ -73,13 +73,13 @@ def _read(path):
 ## Install
 
 ```
-cargo install --git https://github.com/tahsmith/pyramid
+cargo install --git https://github.com/tahsmith/callorder
 ```
 
 ## Usage
 
 ```
-pyramid [--check | --stdout] [--verify] PATH...
+callorder [--check | --stdout | --strict] [--verify] PATH...
 ```
 
 `PATH` is a `.py` file, a directory (searched recursively; hidden
@@ -91,6 +91,7 @@ default.
 |---|---|
 | `--check` | List files that would change; exit 1 if any would. |
 | `--stdout` | Print the result for one file instead of writing it. |
+| `--strict` | Report every pair of definitions that breaks the ordering rules, including those the normal mode leaves in place; change nothing; exit 1 if any. See [Strict mode](#strict-mode). |
 | `--verify` | Also re-parse each changed file and compare its other statements with the input. About twice as slow. |
 
 Exit status 2 means a file could not be read or parsed; such files are left
@@ -145,11 +146,67 @@ this order can affect:
   `runtime_checkable`, `fixture`, `no_type_check` and `deprecated`.
 
 When these constraints conflict, the run is left unchanged and a warning is
-printed.
+printed. A definition that must stay above another is placed directly above
+it where possible, rather than above unrelated definitions.
 
 One effect cannot be avoided: the order of names in the module's namespace
 changes, which code that iterates over a module's attributes in definition
 order can observe.
+
+## Strict mode
+
+`--strict` reports every pair of top-level definitions that breaks the
+ordering rules, whether or not the normal mode can fix it, and says why the
+normal mode leaves it in place. It changes nothing and exits 1 if it reports
+anything. It considers the whole module, across the statements that separate
+runs of definitions.
+
+Two kinds of violation are reported:
+
+- a definition below one it uses (except within mutual recursion, and except
+  a private definition that uses a public one);
+- a public definition below a private one (the first private definition
+  above it).
+
+```python
+class _Base:
+    pass
+
+
+class Plugin(_Base):
+    pass
+
+
+def _read(path):
+    with open(path) as f:
+        return f.read()
+
+
+LIMIT = 3
+
+
+def load(path):
+    return _read(path)[:LIMIT]
+```
+
+```
+$ callorder --strict example.py
+example.py:5: public `Plugin` is below private `_Base` (line 1); not moved: `_Base` is used when `Plugin` is defined
+example.py:5: `Plugin` uses `_Base`, which is above it (line 1); not moved: `_Base` is used when `Plugin` is defined
+example.py:17: public `load` is below private `_Base` (line 1); not moved past the statement at line 14
+example.py:17: `load` uses `_read`, which is above it (line 9); not moved past the statement at line 14
+```
+
+The reasons are:
+
+| Reason | Meaning |
+|---|---|
+| fixed by the normal mode | Running `callorder` fixes it. |
+| not moved past the statement at line N | A statement that is not a definition lies between them. |
+| not moved: `X` is used when `Y` is defined | Directly or through other definitions; moving it would raise `NameError` or change behaviour. |
+| not moved: both run code when defined | Both have side effects at definition time, so their order may be observable. |
+| not moved: circular definition-time references, ... | The normal mode leaves the whole run unchanged. |
+| not moved: constraints on other definitions place them so | The order is forced by constraints between other definitions. |
 
 ## Safety checks
 
@@ -168,7 +225,7 @@ compares each reordered tree with the original:
 
 | Check | Django 6.1.4 | PyTorch 2.16.0 (CPU) |
 |---|---|---|
-| Files reordered | 258 of 2,923 | 1,202 of 2,512 |
+| Files reordered | 260 of 2,923 | 1,208 of 2,512 |
 | A second run changes nothing | yes | yes |
 | Same files compile | 2,922 files | 2,512 files |
 | Importing every module gives the same results | 908 modules | 2,510 modules |
@@ -209,8 +266,8 @@ processed in parallel. Parsing takes about three quarters of the time.
 
 ```
 cargo test
-cargo run --release --example bench -- DIR   # single-threaded parse and reorder times
-PYRAMID_DEBUG=1 pyramid --check FILE        # each run's sort keys, references and constraints
+cargo run --release --example bench -- DIR  # single-threaded parse and reorder times
+CALLORDER_DEBUG=1 callorder --check FILE    # each run's sort keys, references and constraints
 ```
 
 ## License

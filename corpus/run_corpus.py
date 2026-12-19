@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Run pyramid over large real packages and check that behaviour is unchanged.
+"""Run callorder over large real packages and check that behaviour is unchanged.
 
 For each package the original tree and a reordered copy are compared:
 
-1. pyramid runs over every .py file; a second run must change nothing.
+1. callorder runs over every .py file; a second run must change nothing.
 2. The same files must compile (the original may contain deliberate errors).
 3. Importing every module must give the same failures.
 4. Package behaviour: Django's own test suite must give the same failures;
@@ -11,7 +11,7 @@ For each package the original tree and a reordered copy are compared:
    must give identical results.
 
 Usage: python3 corpus/run_corpus.py [django] [torch] [--work DIR]
-Needs uv and network access. Build pyramid first (cargo build --release).
+Needs uv and network access. Build callorder first (cargo build --release).
 """
 
 import argparse
@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PYRAMID = ROOT / "target" / "release" / "pyramid"
+CALLORDER = ROOT / "target" / "release" / "callorder"
 PYTHON = "3.12"
 
 DJANGO_TAG = "6.1.4"
@@ -137,8 +137,8 @@ def main() -> int:
     ap.add_argument("--work", type=Path, default=ROOT / "target" / "corpus")
     args = ap.parse_args()
 
-    if not PYRAMID.exists():
-        sys.exit(f"{PYRAMID} not found; run cargo build --release")
+    if not CALLORDER.exists():
+        sys.exit(f"{CALLORDER} not found; run cargo build --release")
     args.work.mkdir(parents=True, exist_ok=True)
 
     results = {}
@@ -161,7 +161,7 @@ def run_django(work: Path) -> dict:
         sh(["git", "clone", "-q", "--depth", "1", "--branch", DJANGO_TAG,
             "https://github.com/django/django.git", orig])
     new = work / "reordered"
-    checks = {"pyramid": reorder_tree(orig, new)}
+    checks = {"callorder": reorder_tree(orig, new)}
 
     py = make_venv(work / "venv", DJANGO_TEST_DEPS)
     checks["compile"] = compare_compile(py, orig, new)
@@ -176,14 +176,14 @@ def run_django(work: Path) -> dict:
 
 def run_torch(work: Path) -> dict:
     # The reordered venv is installed with copies, not links into uv's cache,
-    # and its torch package is replaced by a copy, because pyramid rewrites
+    # and its torch package is replaced by a copy, because callorder rewrites
     # files in place.
     py_orig = make_venv(work / "venv-orig", [TORCH, "numpy"], index=TORCH_INDEX)
     py_new = make_venv(work / "venv-reordered", [TORCH, "numpy"], index=TORCH_INDEX, copy=True)
     site_orig, site_new = site_packages(py_orig), site_packages(py_new)
 
     # Start from a fresh copy (new files, not links) of the original package.
-    checks = {"pyramid": reorder_tree(site_orig / "torch", site_new / "torch")}
+    checks = {"callorder": reorder_tree(site_orig / "torch", site_new / "torch")}
 
     checks["compile"] = compare_compile(py_orig, site_orig / "torch", site_new / "torch")
     checks["import_all"] = compare_json(
@@ -201,21 +201,21 @@ def run_torch(work: Path) -> dict:
 
 
 def reorder_tree(orig: Path | None, new: Path) -> tuple[bool, str]:
-    """Run pyramid over `new` (a fresh copy of `orig` if given), then again
+    """Run callorder over `new` (a fresh copy of `orig` if given), then again
     to check that a second pass changes nothing."""
     if orig is not None:
         if new.exists():
             shutil.rmtree(new)
         shutil.copytree(orig, new, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__"))
     t = time.time()
-    first = sh([PYRAMID, new], capture=True, check=False)
+    first = sh([CALLORDER, new], capture=True, check=False)
     elapsed = time.time() - t
     reordered = sum(l.startswith("reordered ") for l in first.stdout.splitlines())
     errors = [l for l in first.stderr.splitlines() if "syntax error" in l]
     warnings = [l for l in first.stderr.splitlines() if "syntax error" not in l]
     for line in first.stderr.splitlines():
-        print("  pyramid:", line.replace(str(new) + "/", ""))
-    second = sh([PYRAMID, "--check", new], capture=True, check=False)
+        print("  callorder:", line.replace(str(new) + "/", ""))
+    second = sh([CALLORDER, "--check", new], capture=True, check=False)
     unstable = [l for l in second.stdout.splitlines() if l.startswith("would reorder")]
     for line in unstable:
         print("  not stable:", line)
